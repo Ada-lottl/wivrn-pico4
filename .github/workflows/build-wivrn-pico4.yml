@@ -1,0 +1,80 @@
+
+    
+  
+name: Build WiVRn for Pico 4
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pico4:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64:4.0.20260805.254769
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: WiVRn/WiVRn
+          ref: f94e453f74b59e72e56b23e9ef8b8fa0c7fb8d00
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Apply Pico 4 decoder patch
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('client/decoder/v4l2/v4l2_decoder.cpp')
+          s = p.read_text()
+          def replace_once(old, new):
+              global s
+              if s.count(old) != 1:
+                  raise SystemExit('Unexpected upstream source: ' + old)
+              s = s.replace(old, new, 1)
+          replace_once('std::strcmp(reinterpret_cast<const char *>(caps.driver), "iris_driver") == 0',
+                       '''(std::strcmp(reinterpret_cast<const char *>(caps.driver), "iris_driver") == 0 ||
+                          std::strcmp(reinterpret_cast<const char *>(caps.driver), "qcom-venus") == 0)''')
+          replace_once('if (codec_type != wivrn::video_codec::h265)',
+                       '''v4l2_capability driver_caps{};
+          ioctl_or_throw(fd.get_fd(), VIDIOC_QUERYCAP, &driver_caps, "VIDIOC_QUERYCAP");
+          const bool venus = std::strcmp(reinterpret_cast<const char *>(driver_caps.driver), "qcom-venus") == 0;
+          spdlog::info("Pico4 patch: selected decoder driver {}, defer capture {}", reinterpret_cast<const char *>(driver_caps.driver), venus);
+          if (!venus && codec_type != wivrn::video_codec::h265)''')
+          replace_once('v4l2_requestbuffers req{.count = capture_buffer_count, .type = capture_type, .memory = V4L2_MEMORY_MMAP};',
+                       '''unsigned int requested = capture_buffer_count;
+          v4l2_control minimum{.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE};
+          if (xioctl(fd.get_fd(), VIDIOC_G_CTRL, &minimum) == 0 && minimum.value > 0)
+              requested = std::max(requested, static_cast<unsigned int>(minimum.value) + 4u);
+          spdlog::info("Pico4 patch: requesting {} capture buffers", requested);
+          v4l2_requestbuffers req{.count = requested, .type = capture_type, .memory = V4L2_MEMORY_MMAP};''')
+          p.write_text(s)
+          PY
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --check
+          git diff --stat
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librsvg2-bin npm
+          wget https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.2/KTX-Software-4.4.2-Linux-arm64.deb
+          sudo dpkg --install KTX-Software-4.4.2-Linux-arm64.deb
+          npm install --global @gltf-transform/cli@4.1.1
+      - name: Configure
+        run: |
+          cmake --preset frame -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWIVRN_CSS=images/wivrn-nightly.css \
+            -DFETCHCONTENT_BASE_DIR="$GITHUB_WORKSPACE/cmake-fetch" \
+            -DCMAKE_INSTALL_PREFIX=/usr
+      - name: Build and stage
+        run: |
+          DESTDIR="$GITHUB_WORKSPACE/install" cmake --build build --target install --parallel 2
+          test -x install/usr/bin/wivrn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wivrn-pico4-client
+          path: install/usr
+          if-no-files-found: error
+
